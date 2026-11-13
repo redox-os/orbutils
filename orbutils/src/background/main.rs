@@ -2,12 +2,12 @@ use image::RgbaImage;
 use libredox::flag;
 use log::{error, warn};
 use std::{
+    cell::RefCell,
     collections::{BTreeSet, HashMap},
     env,
     fs::{self, File},
     os::unix::io::{AsRawFd, FromRawFd, RawFd},
     path::PathBuf,
-    sync::Mutex,
     time::SystemTime,
 };
 use xxhash_rust::const_xxh3::xxh3_64;
@@ -130,7 +130,9 @@ fn get_cached_background(path: &str, mode: BackgroundMode, w: u32, h: u32) -> Op
     Some(cache_dir.join(format!("{:x}.bmp", hash)))
 }
 
-static CACHED_IMAGES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+thread_local! {
+static CACHED_IMAGES: RefCell<BTreeSet<String>> = RefCell::new(BTreeSet::new());
+}
 
 fn scale_and_cache(
     source: &str,
@@ -143,11 +145,11 @@ fn scale_and_cache(
 
     if let Some(ref path) = cache_path {
         if path.exists() {
-            if let Ok(mut cached_images) = CACHED_IMAGES.lock() {
+            CACHED_IMAGES.with_borrow_mut(|cached_images| {
                 if let Some(name) = path.file_name().map(|x| x.to_string_lossy()) {
                     cached_images.insert(name.to_string());
                 }
-            }
+            });
             if let Ok(img) = Image::from_path(path) {
                 return Ok(img);
             }
@@ -175,16 +177,16 @@ fn scale_and_cache(
                 rgba_bytes.extend_from_slice(&[color.r(), color.g(), color.b(), color.a()]);
             }
 
+            CACHED_IMAGES.with_borrow_mut(|cached_images| {
+                if let Some(name) = path.file_name().map(|x| x.to_string_lossy()) {
+                    cached_images.insert(name.to_string());
+                }
+            });
+
             std::thread::spawn(move || {
                 if let Some(img_buffer) = RgbaImage::from_raw(width, height, rgba_bytes) {
                     if let Err(err) = img_buffer.save(&path) {
                         warn!("Unable to write background cache: {err:?}");
-                    } else {
-                        if let Ok(mut cached_images) = CACHED_IMAGES.lock() {
-                            if let Some(name) = path.file_name().map(|x| x.to_string_lossy()) {
-                                cached_images.insert(name.to_string());
-                            }
-                        }
                     }
                 }
             });
@@ -205,21 +207,18 @@ fn remove_unused_cache() -> std::io::Result<()> {
 
     let paths = fs::read_dir(&cache_dir)?;
 
-    let Ok(cached_images) = CACHED_IMAGES.lock() else {
-        return Ok(());
-    };
-
-    for path in paths {
-        let Ok(path) = path else {
-            continue;
-        };
-        let name = path.file_name().to_string_lossy().to_string();
-        if !cached_images.contains(&name) {
-            fs::remove_file(path.path())?;
+    CACHED_IMAGES.with_borrow(|cached_images| -> std::io::Result<()> {
+        for path in paths {
+            let Ok(path) = path else {
+                continue;
+            };
+            let name = path.file_name().to_string_lossy().to_string();
+            if !cached_images.contains(&name) {
+                fs::remove_file(path.path())?;
+            }
         }
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 fn get_full_url(path: &str) -> Result<String, String> {
